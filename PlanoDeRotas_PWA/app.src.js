@@ -301,7 +301,7 @@ catch (e) {
 // Bumped by hand on every delivered index.html. Lets the update-check below tell a
 // genuinely stale open tab/PWA (still running old JS in memory) apart from a real bug —
 // see the update banner set up at the bottom of this file.
-const APP_BUILD = "2026-11-28-visitas-em-curso";
+const APP_BUILD = "2026-12-01-vendas-cliente";
 // Firestore rejects any single document over 1 MiB. Both the client list
 // (clients/current) and the product list (products/current) are stored as ONE
 // document, so imports are checked against this conservative limit up front
@@ -3377,6 +3377,9 @@ function CompanySales() {
         TreeTable({ id: "prod", title: "Produtos mais vendidos", head: "Produto", data: calc.prodTree, rank: true, limit: topN, search: true, label: (code) => (items[code] && items[code].d) || code }),
         mtH(MtMarketSales, { sm: calc.sm, prevMs: calc.prevMs, unit, fmtU, items, fkey: JSON.stringify([path, chans, cats, brands]), projF: curOnly && domCur ? dimCur / domCur : 1, curLabel: monthsLabel(calc.sm), prevLabel: monthsLabel(calc.prevMs), curOnly, chOf,
             passSeller: (s) => path.every((p) => fieldOf(s, p.k) === p.val) && (!chans.length || chans.includes(chOf(s))),
+            passItem: (code) => (!cats.length || cats.includes((items[code] && items[code].c) || "SEM CATEGORIA")) && (!brands.length || brands.includes(brandOf(code))) }),
+        mtH(MtClientSales, { sm: calc.sm, prevMs: calc.prevMs, unit, fmtU, items, fkey: JSON.stringify([path, chans, cats, brands]), projF: curOnly && domCur ? dimCur / domCur : 1, curLabel: monthsLabel(calc.sm), prevLabel: monthsLabel(calc.prevMs), curOnly, chOf,
+            passSeller: (s) => path.every((p) => fieldOf(s, p.k) === p.val) && (!chans.length || chans.includes(chOf(s))),
             passItem: (code) => (!cats.length || cats.includes((items[code] && items[code].c) || "SEM CATEGORIA")) && (!brands.length || brands.includes(brandOf(code))) }));
 }
 // ---- the header + view used for metas-only people (and managers / owner) ----
@@ -6014,6 +6017,182 @@ function MtMarketSales({ sm, prevMs, unit, fmtU, items, passSeller, passItem, fk
             mtH("div", { className: "text-[10px] text-stone-400 px-3 py-2" }, "Clientes = clientes da rota nesse mercado. " + (calc.prev ? (curOnly ? "▲▼ = ritmo do mês vs " : "▲▼ vs ") + prevLabel + ". " + "“Sem compra” = compraram em " + prevLabel + (curOnly ? " e ainda não este mês. " : " e não neste período. ") : "") + (focus.length ? "⭐ = clientes que compraram pelo menos um produto em foco. " : "") + "“SEM MERCADO” = clientes fora das rotas (distribuidores, corporate...).")),
         lostAll > 0 && mtH("div", { className: "text-[11px] text-stone-500 text-center" }, lostAll + " clientes " + (curOnly ? "ainda sem compra este mês" : "sem compra neste período") + " · toque num mercado para ver quem"),
         mtH("button", { onClick: exportX, className: "w-full bg-emerald-600 text-white rounded-lg py-3 font-semibold flex items-center justify-center gap-2 active:bg-emerald-700" }, mtH(Download, { size: 16 }), " Exportar vendas por mercado (Excel)"));
+}
+
+// ======================= VENDAS DA EMPRESA: vendas por cliente (só Admin / Direção) =======================
+// Same per-customer SAP detail as "vendas por mercado" (metas_sales/cli-YYYY-MM, read only when opened).
+// Search a client by name, SAP code or Primavera code; tap to see value per month and the products bought.
+function mtCliByClient(docs, months, custList, passSeller, passItem, items) {
+    const out = {};
+    months.forEach((m) => {
+        const d = docs[m]; if (!d) return;
+        const { codes, data } = mtCliDecode(d.rows);
+        for (const row of data) {
+            const seller = mtCliSeller(row, custList); if (!seller || seller === "0" || !passSeller(seller)) continue;
+            const cid = row[0] || ""; if (!cid) continue;
+            for (let j = 2; j < row.length; j += 4) {
+                const code = codes[row[j]]; if (!passItem(code)) continue;
+                const it = items[code]; const q = row[j + 1] || 0, kz = row[j + 2] || 0;
+                const t = row[j + 3] || (it && it.w > 0 ? (q * it.w) / 1000 : 0);
+                if (!q && !kz) continue;
+                const C = out[cid] || (out[cid] = { seller, v: { kz: 0, t: 0, cx: 0 }, mv: {}, prod: {} });
+                C.v.kz += kz; C.v.t += t; C.v.cx += q;
+                const MV = C.mv[m] || (C.mv[m] = { kz: 0, t: 0, cx: 0 }); MV.kz += kz; MV.t += t; MV.cx += q;
+                const P = C.prod[code] || (C.prod[code] = { v: { kz: 0, t: 0, cx: 0 }, mv: {} });
+                P.v.kz += kz; P.v.t += t; P.v.cx += q;
+                const PM = P.mv[m] || (P.mv[m] = { kz: 0, t: 0, cx: 0 }); PM.kz += kz; PM.t += t; PM.cx += q;
+            }
+        }
+    });
+    return out;
+}
+function MtClientSales({ sm, prevMs, unit, fmtU, items, passSeller, passItem, fkey, projF, curLabel, prevLabel, curOnly, chOf }) {
+    const [open, setOpen] = useState(false);
+    const [docs, setDocs] = useState(null);
+    const [missing, setMissing] = useState([]);
+    const [custList, setCustList] = useState({});
+    const [err, setErr] = useState(null);
+    const [q, setQ] = useState("");
+    const [sel, setSel] = useState("");
+    const [nCli, setNCli] = useState(20);
+    const months = useMemo(() => [...new Set(sm.concat(prevMs))].sort(), [sm.join(), prevMs.join()]);
+    useEffect(() => {
+        if (!open) return;
+        let dead = false;
+        (async () => {
+            try {
+                const [cl, ...ds] = await Promise.all([mtCustomers(false)].concat(months.map((m) => mtGet("metas_sales/cli-" + m, false))));
+                if (dead) return;
+                const o = {}, miss = []; months.forEach((m, i) => { if (ds[i] && Array.isArray(ds[i].rows)) o[m] = ds[i]; else miss.push(m); });
+                setCustList(cl || {}); setDocs(o); setMissing(miss);
+            } catch (e) { if (!dead) setErr(String(e.message || e)); }
+        })();
+        return () => { dead = true; };
+    }, [open, months.join()]);
+    const focus = (typeof window !== "undefined" && window.__mtFocus) || [];
+    const calc = useMemo(() => {
+        if (!docs) return null;
+        const route = (typeof window !== "undefined" && window.__mtRouteClients) || [];
+        const routeById = {}; route.forEach((c) => { if (c.id) routeById[mtCode(c.id)] = c; });
+        const cur = mtCliByClient(docs, sm, custList, passSeller, passItem, items);
+        const prev = prevMs.length ? mtCliByClient(docs, prevMs, custList, passSeller, passItem, items) : null;
+        const ids = [...new Set(Object.keys(cur).concat(prev ? Object.keys(prev) : []))];
+        const norm = (x) => String(x || "").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "");
+        const list = ids.map((id) => {
+            const c = cur[id], p = prev && prev[id], rc = routeById[id] || {};
+            const name = rc.name || ("Cliente " + id);
+            return { id, name, oldCode: rc.oldCode || "", market: rc.market ? mtMk(rc.market) : "", seller: (c || p).seller, ch: chOf ? chOf((c || p).seller) : "",
+                v: c ? c.v : { kz: 0, t: 0, cx: 0 }, pv: p ? p.v : null, mv: c ? c.mv : {}, prod: c ? c.prod : {}, pprod: p ? p.prod : {},
+                key: norm(name + " " + id + " " + (rc.oldCode || "") + " " + (c || p).seller) };
+        });
+        return { list, norm, hasPrev: !!prev };
+    }, [docs, custList, fkey, sm.join(), prevMs.join(), items]);
+    const vu = (v) => (v ? v[unit] : 0);
+    const multi = sm.length > 1;
+    const numM = (n) => !n ? "" : unit === "kz" ? (n / 1e6).toLocaleString("pt-PT", { minimumFractionDigits: 1, maximumFractionDigits: 1 }) : unit === "t" ? n.toLocaleString("pt-PT", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : mtFmt(n);
+    const fmtT = multi ? numM : fmtU;
+    const mLab = (m) => MT_MESES[+m.split("-")[1] - 1].slice(0, 3) + (sm.some((x) => x.slice(0, 4) !== m.slice(0, 4)) ? " " + m.slice(2, 4) : "");
+    const chgP = (a, b) => (b ? Math.round(((a * projF - b) / Math.abs(b)) * 1000) / 10 : null);
+    const Ch = ({ a, b }) => { const c = chgP(a, b); if (c == null) return null; return mtH("span", { className: `text-[10px] font-semibold ${c >= 0 ? "text-emerald-600" : "text-rose-600"}` }, (c >= 0 ? "▲" : "▼") + Math.abs(c).toLocaleString("pt-PT") + "%"); };
+    const card = "bg-white border border-stone-200 rounded-xl p-3";
+    const title = (t) => mtH("div", { className: "text-[11px] font-bold text-stone-400 uppercase tracking-wide mb-2" }, t);
+    const r2 = (n) => Math.round((n || 0) * 100) / 100;
+    const exportClient = (C) => { if (!window.XLSX) { needLib("xlsx").then(() => exportClient(C)).catch(libFail); return; }
+        const wb = XLSX.utils.book_new();
+        const info = [["Cliente", C.name], ["Código SAP", C.id], ["Código Primavera", C.oldCode], ["Vendedor", C.seller], ["Canal", chOf ? mtChannelLabel(C.ch) : ""], ["Mercado", C.market], ["Período", curLabel], ["Valor (Kz)", Math.round(C.v.kz)], ["Toneladas", r2(C.v.t)], ["Caixas", C.v.cx]];
+        if (C.pv) info.push(["Valor " + prevLabel + " (Kz)", Math.round(C.pv.kz)]);
+        const a2 = [["Código", "Produto", "Categoria"].concat(multi ? sm.map((m) => "Kz " + mtMonthLabel(m)) : [], ["Valor (Kz)", "Toneladas", "Caixas"], C.pv ? ["Valor " + prevLabel + " (Kz)", "Caixas " + prevLabel] : [])];
+        Object.entries(C.prod).sort((a, b) => b[1].v.kz - a[1].v.kz).forEach(([code, p]) => { const it = items[code] || {}; const pp = C.pprod[code];
+            a2.push([code, it.d || code, it.c || ""].concat(multi ? sm.map((m) => (p.mv[m] ? Math.round(p.mv[m].kz) : "")) : [], [Math.round(p.v.kz), r2(p.v.t), p.v.cx], C.pv ? [pp ? Math.round(pp.v.kz) : "", pp ? pp.v.cx : ""] : [])); });
+        if (C.pv) Object.entries(C.pprod).filter(([code]) => !C.prod[code]).sort((a, b) => b[1].v.kz - a[1].v.kz).forEach(([code, pp]) => { const it = items[code] || {};
+            a2.push([code, it.d || code, it.c || ""].concat(multi ? sm.map(() => "") : [], [0, 0, 0, Math.round(pp.v.kz), pp.v.cx])); });
+        XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(info), "Cliente");
+        XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(a2), "Produtos");
+        XLSX.writeFile(wb, "Vendas_cliente_" + C.id + "_" + sm.join("_") + ".xlsx");
+    };
+    const exportAll = (rows) => { if (!window.XLSX) { needLib("xlsx").then(() => exportAll(rows)).catch(libFail); return; }
+        const wb = XLSX.utils.book_new();
+        const a1 = [["Código SAP", "Código Primavera", "Cliente", "Vendedor", "Canal", "Mercado"].concat(multi ? sm.map((m) => "Valor " + mtMonthLabel(m) + " (Kz)") : [], ["Valor (Kz)", "Toneladas", "Caixas"], calc.hasPrev ? ["Valor " + prevLabel + " (Kz)"] : [])];
+        rows.forEach((c) => a1.push([c.id, c.oldCode, c.name, c.seller, chOf ? mtChannelLabel(c.ch) : "", c.market].concat(multi ? sm.map((m) => (c.mv[m] ? Math.round(c.mv[m].kz) : "")) : [], [Math.round(c.v.kz), r2(c.v.t), c.v.cx], calc.hasPrev ? [c.pv ? Math.round(c.pv.kz) : ""] : [])));
+        XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(a1), "Clientes");
+        XLSX.writeFile(wb, "Vendas_por_cliente_" + sm.join("_") + ".xlsx");
+    };
+    if (!open) return mtH("button", { onClick: () => setOpen(true), className: "w-full bg-white border-2 border-blue-900 text-blue-900 rounded-xl py-3 font-semibold active:bg-blue-50" }, "👤 Ver vendas por cliente");
+    if (err) return mtH("div", { className: "bg-rose-50 border border-rose-200 text-rose-800 text-sm rounded-lg p-3" }, err);
+    if (!calc) return mtH("div", { className: card + " text-center text-stone-400 text-sm py-6" }, "A carregar vendas por cliente...");
+    const note = missing.length ? mtH("div", { className: "text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded-lg p-2" }, "Sem detalhe por cliente para " + missing.map(mtMonthLabel).join(", ") + ": importe de novo o ficheiro de vendas SAP desse mês.") : null;
+    const C = sel && calc.list.find((c) => c.id === sel);
+    if (C) {
+        const prods = Object.entries(C.prod).sort((a, b) => vu(b[1].v) - vu(a[1].v));
+        const stopped = C.pv ? Object.entries(C.pprod).filter(([code]) => !C.prod[code]).sort((a, b) => b[1].v.kz - a[1].v.kz) : [];
+        const fz = focus.map((f) => ({ name: f.name, ok: !!C.prod[mtCode(f.code || "")] }));
+        return mtH("div", { id: "mt-cli-sales", className: "flex flex-col gap-3 scroll-mt-40" },
+            mtH("button", { onClick: () => { setSel(""); mtScrollTo("mt-cli-sales"); }, className: "self-start text-sm font-semibold text-blue-900" }, "‹ Todos os clientes"),
+            note,
+            mtH("div", { className: "bg-stone-900 text-white rounded-2xl p-4" },
+                mtH("div", { className: "text-stone-400 text-xs" }, curLabel + (curOnly ? " (em curso)" : "")),
+                mtH("div", { className: "text-lg font-bold leading-tight" }, C.name),
+                mtH("div", { className: "text-[11px] text-stone-300" }, "SAP " + C.id + (C.oldCode ? " · Primavera " + C.oldCode : "")),
+                mtH("div", { className: "text-[11px] text-stone-300" }, C.seller + (chOf ? " · " + mtChannelLabel(C.ch) : "") + (C.market ? " · " + C.market : "")),
+                mtH("div", { className: "text-2xl font-bold text-amber-400 mt-1" }, fmtU(vu(C.v))),
+                C.pv && mtH("div", { className: "text-[11px] text-stone-300" }, (curOnly ? "ritmo do mês vs " : "vs ") + prevLabel + ": " + fmtU(vu(C.pv)) + " ", mtH(Ch, { a: vu(C.v), b: vu(C.pv) })),
+                !C.v.kz && !C.v.cx && mtH("div", { className: "text-[11px] text-rose-300 mt-1" }, curOnly ? "Ainda sem compra este mês." : "Sem compra neste período.")),
+            multi && mtH("div", { className: card },
+                title("Mês a mês"),
+                sm.map((m) => mtH("div", { key: m, className: "flex justify-between text-xs py-1 border-b border-stone-100 last:border-0" },
+                    mtH("span", { className: "text-stone-700" }, mtMonthLabel(m)), mtH("span", { className: "font-bold text-blue-900" }, C.mv[m] ? fmtU(vu(C.mv[m])) : "—")))),
+            mtH("div", { className: card },
+                title("Produtos comprados (" + prods.length + ")"),
+                prods.length === 0 ? mtH("div", { className: "text-sm text-stone-400" }, "Nenhum.") :
+                    prods.map(([code, p], i) => { const it = items[code] || {}; const pp = C.pprod[code]; return mtH("div", { key: code, className: "py-1.5 border-b border-stone-100 last:border-0" },
+                        mtH("div", { className: "flex gap-2" },
+                            mtH("div", { className: "w-6 text-xs font-bold text-stone-400 shrink-0" }, i + 1),
+                            mtH("div", { className: "min-w-0 flex-1" },
+                                mtH("div", { className: "text-xs font-semibold text-stone-800 leading-snug" }, it.d || code),
+                                mtH("div", { className: "flex items-center gap-2" },
+                                    mtH("span", { className: "text-[10px] text-stone-500" }, mtFmt(p.v.cx) + " cx · " + r2(p.v.t).toLocaleString("pt-PT") + " t" + (multi ? " · " + sm.filter((m) => p.mv[m]).length + " de " + sm.length + " meses" : "")),
+                                    pp && mtH(Ch, { a: vu(p.v), b: vu(pp.v) }))),
+                            mtH("div", { className: "text-xs font-bold text-blue-900 shrink-0" }, fmtU(vu(p.v))))); })),
+            focus.length > 0 && mtH("div", { className: card },
+                title("⭐ Produtos em foco"),
+                fz.map((f) => mtH("div", { key: f.name, className: "flex justify-between gap-2 text-xs py-1 border-b border-stone-100 last:border-0" },
+                    mtH("span", { className: "font-semibold text-stone-800" }, f.name),
+                    mtH("span", { className: f.ok ? "text-emerald-600 font-semibold" : "text-rose-600 font-semibold" }, f.ok ? "✓ comprou" : "✗ em falta")))),
+            stopped.length > 0 && mtH("div", { className: card },
+                title("Comprou em " + prevLabel + " e não " + (curOnly ? "ainda este mês" : "neste período") + " (" + stopped.length + ")"),
+                stopped.map(([code, pp]) => { const it = items[code] || {}; return mtH("div", { key: code, className: "flex justify-between gap-2 text-xs py-1 border-b border-stone-100 last:border-0" },
+                    mtH("span", { className: "text-stone-800" }, it.d || code), mtH("span", { className: "text-stone-500 shrink-0" }, fmtU(vu(pp.v)))); })),
+            mtH("button", { onClick: () => exportClient(C), className: "w-full bg-emerald-600 text-white rounded-lg py-3 font-semibold flex items-center justify-center gap-2 active:bg-emerald-700" }, mtH(Download, { size: 16 }), " Exportar cliente (Excel)"));
+    }
+    const words = calc.norm(q).split(/\s+/).filter(Boolean);
+    const found = calc.list.filter((c) => (vu(c.v) > 0 || c.pv) && words.every((w) => c.key.includes(w))).sort((a, b) => (vu(b.v) - vu(a.v)) || (vu(b.pv) - vu(a.pv)));
+    const td = "px-2 py-1.5 border-t border-stone-200 text-right whitespace-nowrap bg-white";
+    return mtH("div", { id: "mt-cli-sales", className: "flex flex-col gap-3 scroll-mt-40" },
+        note,
+        mtH("div", { className: "bg-white border border-stone-200 rounded-xl overflow-hidden" },
+            mtH("div", { className: "flex justify-between items-baseline px-3 pt-3 pb-2" },
+                mtH("div", { className: "text-[11px] font-bold text-stone-400 uppercase tracking-wide" }, "Vendas por cliente · toque para abrir"),
+                mtH("div", { className: "text-[10px] text-stone-400" }, unit === "kz" ? (multi ? "M Kz" : "Kz") : unit === "t" ? "Toneladas" : "Caixas")),
+            mtH("div", { className: "px-3 pb-2" },
+                mtH("input", { type: "search", value: q, onChange: (e) => { setQ(e.target.value); setNCli(20); }, placeholder: "🔍 Nome, código SAP ou Primavera", className: "w-full border border-stone-300 rounded-lg px-3 py-2 text-sm" })),
+            found.length === 0 ? mtH("div", { className: "text-sm text-stone-400 px-3 pb-3" }, words.length ? "Nenhum cliente encontrado com os filtros atuais." : "Sem vendas.") :
+                mtH("div", { "data-hscroll": "1", className: "overflow-x-auto overflow-y-hidden", style: { overflowX: "auto", overflowY: "hidden", overscrollBehaviorX: "none" } },
+                    mtH("table", { className: "w-full text-[11px] border-separate", style: { borderSpacing: 0 } },
+                        mtH("thead", null, mtH("tr", { className: "bg-blue-900 text-white" },
+                            mtH("th", { className: "sticky left-0 z-[1] bg-blue-900 px-2 py-1.5 text-left font-semibold whitespace-nowrap" }, "Cliente"),
+                            ...(multi ? sm.map((x) => mtH("th", { key: x, className: "px-2 py-1.5 text-right font-semibold whitespace-nowrap" }, mLab(x))) : []),
+                            mtH("th", { className: "px-2 py-1.5 text-right font-semibold" }, "Total"),
+                            calc.hasPrev && mtH("th", { className: "px-2 py-1.5 text-right font-semibold whitespace-nowrap" }, "vs ant."))),
+                        mtH("tbody", null, found.slice(0, nCli).map((c) => { const ch = c.pv ? chgP(vu(c.v), vu(c.pv)) : null; return mtH("tr", { key: c.id, onClick: () => { setSel(c.id); mtScrollTo("mt-cli-sales"); }, className: "cursor-pointer" },
+                            mtH("td", { className: "sticky left-0 z-[1] bg-white px-2 py-1.5 border-t border-stone-200 max-w-[170px] shadow-[3px_0_4px_-3px_rgba(0,0,0,0.25)]" },
+                                mtH("div", { className: "font-semibold text-stone-900 truncate" }, mtH("span", { className: "text-blue-600" }, "▸ "), c.name),
+                                mtH("div", { className: "text-[10px] text-stone-400 truncate" }, c.seller + " · SAP " + c.id)),
+                            ...(multi ? sm.map((m) => mtH("td", { key: m, className: td + " text-stone-700" }, numM(vu(c.mv[m])))) : []),
+                            mtH("td", { className: td + " font-bold text-blue-900" }, vu(c.v) ? fmtT(vu(c.v)) : "—"),
+                            calc.hasPrev && mtH("td", { className: td }, ch == null ? "" : mtH("span", { className: ch >= 0 ? "text-emerald-600" : "text-rose-600" }, (ch >= 0 ? "▲ " : "▼ ") + Math.abs(ch).toLocaleString("pt-PT") + "%"))); })))),
+            found.length > nCli && mtH("button", { onClick: () => setNCli(nCli + 30), className: "w-full text-sm text-blue-900 font-semibold py-2 border-t border-stone-100" }, "Ver mais clientes (" + (found.length - nCli) + ")"),
+            mtH("div", { className: "text-[10px] text-stone-400 px-3 py-2" }, found.length + " clientes · segue os filtros acima (meses, canal, categoria, marca, equipa)." + (calc.hasPrev ? " ▲▼ " + (curOnly ? "ritmo do mês vs " : "vs ") + prevLabel + "; “—” = comprou em " + prevLabel + " e não agora." : ""))),
+        found.length > 0 && mtH("button", { onClick: () => exportAll(found), className: "w-full bg-emerald-600 text-white rounded-lg py-3 font-semibold flex items-center justify-center gap-2 active:bg-emerald-700" }, mtH(Download, { size: 16 }), " Exportar vendas por cliente (Excel)"));
 }
 
 // ---- Login picker: channel tabs -> team/province -> name ----

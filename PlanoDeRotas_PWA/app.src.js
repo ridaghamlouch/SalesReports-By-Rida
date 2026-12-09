@@ -301,7 +301,7 @@ catch (e) {
 // Bumped by hand on every delivered index.html. Lets the update-check below tell a
 // genuinely stale open tab/PWA (still running old JS in memory) apart from a real bug —
 // see the update banner set up at the bottom of this file.
-const APP_BUILD = "2026-12-01-vendas-cliente";
+const APP_BUILD = "2026-12-09-gps-espera";
 // Firestore rejects any single document over 1 MiB. Both the client list
 // (clients/current) and the product list (products/current) are stored as ONE
 // document, so imports are checked against this conservative limit up front
@@ -7043,9 +7043,13 @@ function RouteApp() {
     // "Iniciar Visita" a fresh fix is usually already waiting and the visit starts instantly.
     // Tracking stops when they leave the dashboard or the app goes to the background (saves battery).
     const gpsWarmRef = useRef(null); // { lat, lng, accuracy, at }
+    // Anyone waiting for a position (an "Iniciar Visita" in progress) listens here, so a fix that the
+    // background tracker gets while the person is waiting is used too, instead of being thrown away.
+    const gpsListenersRef = useRef(new Set());
     const rememberFix = (fix) => {
         const prev = gpsWarmRef.current;
         const now = Date.now();
+        gpsListenersRef.current.forEach((fn) => { try { fn(fix); } catch (e) { } });
         // Keep the newer fix, unless the previous one is only seconds old and clearly more precise.
         if (prev && now - prev.at < 20000 && prev.accuracy < fix.accuracy)
             return;
@@ -7074,65 +7078,76 @@ function RouteApp() {
         document.addEventListener("visibilitychange", onVis);
         return () => { document.removeEventListener("visibilitychange", onVis); stop(); };
     }, [screen]);
+    // Location for "Iniciar Visita". Rules (strict: only positions from right now, never older ones):
+    //  - a precise warm-up fix from the last 30 s is used at once;
+    //  - otherwise we listen with a fast network request AND continuous GPS tracking (not a one-shot
+    //    request that gives up after 30 s — a cold GPS indoors or with weak data often needs 30-90 s);
+    //  - any fix that arrives while waiting (ours or the background tracker's) counts;
+    //  - a fix within 150 m finishes at once; a rougher one finishes after a short grace period;
+    //  - we give up only after 75 s, or earlier if location is blocked / switched off.
     const captureGPS = () => new Promise((resolve) => {
         if (!navigator.geolocation)
             return resolve({ gps: null, errorCode: null });
         const GOOD_ENOUGH_METERS = 150;
         const GRACE_MS = 6000;
-        const HARD_LIMIT_MS = 35000;
+        const HARD_LIMIT_MS = 75000;
         const SLOW_HINT_MS = 10000;
         const WARM_INSTANT_MS = 30000; // a precise warm-up fix this recent is used straight away (no older fallback, to keep visits tied to the real shop)
-        const warmFix = (maxAge) => {
-            const w = gpsWarmRef.current;
-            return w && Date.now() - w.at <= maxAge ? { lat: w.lat, lng: w.lng, accuracy: w.accuracy } : null;
-        };
-        const instant = warmFix(WARM_INSTANT_MS);
-        if (instant && instant.accuracy <= GOOD_ENOUGH_METERS)
-            return resolve({ gps: instant, errorCode: null });
-        let best = null, lastError = null, pending = 2, done = false, graceTimer = null;
+        const w = gpsWarmRef.current;
+        if (w && Date.now() - w.at <= WARM_INSTANT_MS && w.accuracy <= GOOD_ENOUGH_METERS)
+            return resolve({ gps: { lat: w.lat, lng: w.lng, accuracy: w.accuracy }, errorCode: null });
+        let best = null, lastError = null, done = false, graceTimer = null, watchId = null;
+        let netFailed = false, gpsFailed = false;
         const hardTimer = setTimeout(() => finish(), HARD_LIMIT_MS);
         const slowTimer = setTimeout(() => setGpsSlow(true), SLOW_HINT_MS);
         function finish() {
             if (done)
                 return;
             done = true;
+            gpsListenersRef.current.delete(consider);
+            if (watchId != null) { try { navigator.geolocation.clearWatch(watchId); } catch (e) { } }
             clearTimeout(graceTimer);
             clearTimeout(hardTimer);
             clearTimeout(slowTimer);
             setGpsSlow(false);
-            resolve(best ? { gps: best, errorCode: null } : { gps: null, errorCode: lastError });
+            resolve(best ? { gps: best, errorCode: null } : { gps: null, errorCode: lastError || 3 });
         }
-        const settle = () => { pending -= 1; if (pending <= 0)
-            finish(); };
-        const onFix = (pos) => {
+        function consider(fix) {
             if (done)
                 return;
-            const fix = { lat: pos.coords.latitude, lng: pos.coords.longitude, accuracy: Math.round(pos.coords.accuracy) };
-            rememberFix(fix);
             if (!best || fix.accuracy < best.accuracy)
-                best = fix;
+                best = { lat: fix.lat, lng: fix.lng, accuracy: fix.accuracy };
             if (best.accuracy <= GOOD_ENOUGH_METERS)
                 return finish();
             if (!graceTimer)
                 graceTimer = setTimeout(finish, GRACE_MS);
-            settle();
-        };
-        const onError = (err) => {
+        }
+        gpsListenersRef.current.add(consider);
+        const toFix = (pos) => ({ lat: pos.coords.latitude, lng: pos.coords.longitude, accuracy: Math.round(pos.coords.accuracy) });
+        const onError = (isNet) => (err) => {
             if (done)
                 return;
-            lastError = err && err.code != null ? err.code : lastError;
-            if (lastError === 1)
-                return finish();
-            settle();
+            const code = err && err.code != null ? err.code : null;
+            if (code != null && (lastError == null || lastError === 3))
+                lastError = code;
+            if (code === 1)
+                return finish(); // blocked: waiting will not help
+            if (isNet) netFailed = true;
+            else if (code === 2) gpsFailed = true; // location switched off / unavailable (a timeout just keeps trying)
+            if (netFailed && gpsFailed && !best)
+                finish();
         };
-        navigator.geolocation.getCurrentPosition(onFix, onError, { enableHighAccuracy: false, timeout: 10000, maximumAge: 60000 });
-        navigator.geolocation.getCurrentPosition(onFix, onError, { enableHighAccuracy: true, timeout: 30000, maximumAge: 30000 });
+        navigator.geolocation.getCurrentPosition((pos) => rememberFix(toFix(pos)), onError(true), { enableHighAccuracy: false, timeout: 15000, maximumAge: 30000 });
+        try {
+            watchId = navigator.geolocation.watchPosition((pos) => rememberFix(toFix(pos)), onError(false), { enableHighAccuracy: true, timeout: HARD_LIMIT_MS, maximumAge: 0 });
+        }
+        catch (e) { watchId = null; }
     });
     const gpsErrorMessage = (errorCode) => {
         if (errorCode === 1)
             return "A localização está bloqueada para esta app. iPhone: Definições > Privacidade e Segurança > Serviços de Localização > Safari (Websites) > \"Ao Usar a App\". Android: Definições > Apps > Chrome > Permissões > Localização > Permitir. Depois feche e abra a app outra vez.";
         if (errorCode === 3)
-            return "Não foi possível obter a localização a tempo. Verifique se a localização e os dados/Wi-Fi estão ligados e tente novamente. Se estiver dentro de um edifício, aproxime-se de uma janela ou porta. Android: ative também Definições > Localização > Precisão da localização Google.";
+            return "Não foi possível obter a localização a tempo. Saia para a porta ou para o exterior e toque outra vez em Iniciar Visita. Se continuar: abra o Google Maps até aparecer o ponto azul e depois volte à app. Android: ative também Definições > Localização > Precisão da localização Google, e desligue a poupança de bateria.";
         return "Não foi possível obter a localização. Verifique se a localização do telemóvel está ativada (e o modo avião e a poupança de bateria desligados) e tente novamente. Android: ative também Definições > Localização > Precisão da localização Google.";
     };
     // Shown inside a client card while location is slow, or after it failed. Location is mandatory
@@ -7141,7 +7156,7 @@ function RouteApp() {
         if (expandedId !== clientId)
             return null;
         if (gpsCapturing && gpsSlow) {
-            return (React.createElement("div", { className: "text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded p-2" }, "A localização está a demorar (rede fraca ou pouco sinal). Aguarde mais um pouco. Se estiver dentro de um edifício, aproxime-se de uma janela ou porta."));
+            return (React.createElement("div", { className: "text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded p-2" }, "A localização está a demorar (rede fraca ou pouco sinal). Pode levar até 1 minuto — não feche a app. Se estiver dentro de um edifício ou mercado coberto, vá para a porta ou para o exterior."));
         }
         if (locationError && !gpsCapturing) {
             return (React.createElement("div", { className: "text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded p-2" }, locationError));

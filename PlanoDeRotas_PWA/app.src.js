@@ -301,7 +301,7 @@ catch (e) {
 // Bumped by hand on every delivered index.html. Lets the update-check below tell a
 // genuinely stale open tab/PWA (still running old JS in memory) apart from a real bug —
 // see the update banner set up at the bottom of this file.
-const APP_BUILD = "2026-12-09-gps-espera";
+const APP_BUILD = "2026-12-10-cumprimento-excel";
 // Firestore rejects any single document over 1 MiB. Both the client list
 // (clients/current) and the product list (products/current) are stored as ONE
 // document, so imports are checked against this conservative limit up front
@@ -4480,6 +4480,41 @@ function FulfilmentView({ scope } = {}) {
     };
     const p0 = pct(calc.tot[0], calc.tot[1]);
     const levelTitle = nextLevel ? { mgr: "Por gestor", ch: "Por canal", sup: "Por supervisor", seller: "Por vendedor" }[nextLevel[0]] : "";
+    // full export of what is on screen (months, filters, drill-down path); supervisors/managers never get Kz
+    const exportAll = () => { if (!window.XLSX) { needLib("xlsx").then(() => exportAll()).catch(libFail); return; }
+        const uL = unit === "kz" ? "Kz" : unit === "t" ? "Toneladas" : "Caixas", r2 = (n) => unit === "t" ? Math.round(n * 100) / 100 : Math.round(n);
+        const vals = (v) => [r2(v[0]), r2(v[1]), r2(Math.max(0, v[0] - v[1])), v[0] ? pct(v[0], v[1]) : ""];
+        const hd = ["Vendas (" + uL + ")", "Faturado (" + uL + ")", "Por faturar (" + uL + ")", "% faturado"];
+        const sorted = (o) => Object.entries(o).filter(([, v]) => v.d || v.i).sort((a, b) => (b[1].d - b[1].i) - (a[1].d - a[1].i) || b[1].d - a[1].d);
+        const wb = XLSX.utils.book_new(), sheet = (name, aoa) => XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoa), name);
+        const where = path.length ? path.map((p) => (p.k === "ch" ? mtChannelLabel(p.val) : p.val)).join(" > ") : restricted ? "Equipa de " + scope.name : "Toda a empresa";
+        // 1) Resumo
+        const res = [["Cumprimento — " + calc.sm.map(mtMonthLabel).join(" + ") + " — " + where], ["Categoria: " + (cats.length ? cats.join(", ") : "Todas") + " · Canal: " + (chans.length ? chans.map((c) => mtChannelLabel(c === "OUTROS" ? "" : c)).join(", ") : "Todos")], [], ["Canal", "M\u00eas"].concat(hd)];
+        Object.keys(calc.resCh).sort().forEach((c) => calc.sm.forEach((m) => calc.resCh[c][m] && res.push([mtChannelLabel(c === "OUTROS" ? "" : c), mtMonthLabel(m)].concat(vals(calc.resCh[c][m])))));
+        res.push(["Total", ""].concat(vals(calc.tot)));
+        sheet("Resumo", res);
+        // 2) current drill-down level, brand, category, product
+        const toV = (v) => [v.d, v.i];
+        if (nextLevel) sheet(levelTitle.slice(0, 31), [[{ mgr: "Gestor", ch: "Canal", sup: "Supervisor", seller: "Vendedor" }[nextLevel[0]]].concat(hd)].concat(sorted(calc.byLevel).map(([k, v]) => [nextLevel[0] === "ch" ? mtChannelLabel(k) : k].concat(vals(toV(v))))));
+        sheet("Por marca", [["Marca"].concat(hd)].concat(sorted(calc.byBrand).map(([k, v]) => [k].concat(vals(toV(v))))));
+        sheet("Por categoria", [["Categoria"].concat(hd)].concat(sorted(calc.byCat).map(([k, v]) => [k].concat(vals(toV(v))))));
+        sheet("Por produto", [["C\u00f3digo", "Produto", "Categoria", "Marca"].concat(hd)].concat(sorted(calc.byProd).map(([k, v]) => { const it = items[k]; return [k, v.name, (it && it.c) || "", (it && it.b) || prodBrandF[k] || ""].concat(vals(toV(v))); })));
+        // 3) detail: month x salesperson x product, every unit (no Kz for supervisors/managers)
+        const dh = ["M\u00eas", "Canal", "Supervisor", "Vendedor", "C\u00f3digo", "Produto", "Categoria", "Vendas (cx)", "Faturado (cx)", "Por faturar (cx)", "Vendas (t)", "Faturado (t)"].concat(restricted ? [] : ["Vendas (Kz)", "Faturado (Kz)", "Por faturar (Kz)"]);
+        const det = [dh], catSet = new Set(cats);
+        calc.sm.forEach((m) => all[m].agg.forEach((r) => {
+            const it = items[r[2]];
+            if (!calc.sellerOk(r[1]) || (catSet.size && !catSet.has((it && it.c) || "SEM CATEGORIA"))) return;
+            det.push([mtMonthLabel(m), mtChannelLabel(chOfF(r[1]) === "OUTROS" ? "" : chOfF(r[1])), fieldOf(r[1], "sup"), r[1] || "(sem vendedor)", r[2], (it && it.d) || r[2], (it && it.c) || "SEM CATEGORIA",
+                Math.round(r[3]), Math.round(r[5]), Math.round(Math.max(0, r[3] - r[5])), Math.round(r[7] * 100) / 100, Math.round(r[8] * 100) / 100]
+                .concat(restricted ? [] : [Math.round(r[4]), Math.round(r[6]), Math.round(Math.max(0, r[4] - r[6]))]));
+        }));
+        sheet("Detalhe", det);
+        // 4) orders still to invoice
+        sheet("Por faturar", [["Encomenda", "Data", "SAP cliente", "Cliente", "Vendedor", "Caixas por faturar"].concat(restricted ? [] : ["Kz por faturar"])].concat(
+            calc.pend.slice().sort((a, b) => (a[4] || "").localeCompare(b[4] || "") || (a[2] < b[2] ? -1 : 1)).map((p) => [p[1], p[2].split("-").reverse().join("/"), p[3], p[4], p[5], Math.round(p[6])].concat(restricted ? [] : [p[7]]))));
+        XLSX.writeFile(wb, "Cumprimento_" + calc.sm.join("_") + (restricted ? "_" + String(scope.name || "").replace(/[^\w-]+/g, "_") : "") + ".xlsx");
+    };
     const pendBy = {};
     calc.pend.forEach((p) => { const o = pendBy[p[3]] || (pendBy[p[3]] = { cust: p[3], name: p[4], seller: p[5], kz: 0, q: 0, n: 0, last: "" }); o.kz += p[7]; o.q += p[6]; o.n++; if (p[2] > o.last) o.last = p[2]; });
     const pendList = Object.values(pendBy).sort((a, b) => restricted ? b.q - a.q : b.kz - a.kz);
@@ -4491,7 +4526,9 @@ function FulfilmentView({ scope } = {}) {
                 mtH(MtMultiSelect, { label: "Mês", values: selMonths, onChange: setSelMonths, required: true, options: idx.map((m) => [m, mtMonthLabel(m)]) }),
                 mtH(MtMultiSelect, { label: "Categoria", values: cats, onChange: setCats, allLabel: "Todas", options: calc.catList.map((c) => [c, c]) })),
             calc.chanList.length > 1 && mtH(MtMultiSelect, { label: "Canal", values: chans, onChange: (v) => { setChans(v); setPath([]); setOpenRes([]); }, allLabel: "Todos", options: calc.chanList.map((c) => [c, mtChannelLabel(c === "OUTROS" ? "" : c)]) }),
-            mtH("div", { className: "text-[11px] text-stone-400" }, calc.updated ? "Relatório SAP importado em " + new Date(calc.updated).toLocaleString("pt-PT", { dateStyle: "short", timeStyle: "short" }) : "")),
+            mtH("div", { className: "flex items-center justify-between gap-2" },
+                mtH("div", { className: "text-[11px] text-stone-400" }, calc.updated ? "Relatório SAP importado em " + new Date(calc.updated).toLocaleString("pt-PT", { dateStyle: "short", timeStyle: "short" }) : ""),
+                mtH("button", { onClick: exportAll, className: "shrink-0 text-xs font-semibold text-emerald-700 border border-emerald-600 rounded-lg px-2.5 py-1 active:bg-emerald-50" }, "\u2B07 Exportar Excel"))),
         path.length > 0 && mtH("div", { className: "flex flex-wrap items-center gap-1 text-xs" },
             mtH("button", { onClick: () => setPath([]), className: "px-2 py-1 rounded bg-white border border-stone-200 text-blue-900 font-semibold" }, "Início"),
             path.map((p, i) => mtH(React.Fragment, { key: i },
